@@ -35,6 +35,8 @@ export type RefillResult = {
   extracted: number;
   recycled: number;
   sourcesQueued?: number;
+  /** Silents exhausted reencolados (segunda pasada cold + CTA llamada). */
+  secondPassQueued?: number;
   errors: string[];
   starvationAlerted?: boolean;
 };
@@ -59,6 +61,89 @@ async function promoteNewToQueued(limit: number): Promise<number> {
     UPDATE public_owner_leads p
     SET status = 'queued', queued_at = COALESCE(queued_at, NOW()), updated_at = NOW()
     FROM cte WHERE p.id = cte.id
+    RETURNING p.id
+  `;
+  return r.rows.length;
+}
+
+/**
+ * Cuando opendata/extract no dan leads nuevos: reencola silents exhausted
+ * (nunca abrieron) como cold de segunda pasada. Evita cola=0.
+ */
+async function requeueSilentSecondPass(limit: number): Promise<number> {
+  if (limit <= 0) return 0;
+  const note = `second-pass-call:${new Date().toISOString().slice(0, 10)}`;
+  const r = await sql`
+    WITH cte AS (
+      SELECT id
+      FROM public_owner_leads
+      WHERE status = 'sent'
+        AND opted_out = false
+        AND opened_at IS NULL
+        AND clicked_at IS NULL
+        AND signed_up_at IS NULL
+        AND sequence_status = 'exhausted'
+        AND COALESCE(touch_count, 0) <= 4
+        AND sent_at < NOW() - INTERVAL '10 days'
+        AND COALESCE(notes, '') NOT ILIKE '%second-pass-call%'
+      ORDER BY sent_at ASC
+      LIMIT ${limit}
+      FOR UPDATE SKIP LOCKED
+    )
+    UPDATE public_owner_leads p
+    SET status = 'queued',
+        queued_at = NOW(),
+        sequence_status = 'active',
+        next_touch_at = NULL,
+        next_touch_kind = NULL,
+        touch_count = 0,
+        notes = CASE
+          WHEN notes IS NULL OR notes = '' THEN ${note}
+          ELSE notes || ' | ' || ${note}
+        END,
+        updated_at = NOW()
+    FROM cte
+    WHERE p.id = cte.id
+    RETURNING p.id
+  `;
+  return r.rows.length;
+}
+
+/** Tercera pasada: ya tuvieron second-pass, frío ≥21 días, siguen silent. */
+async function requeueSilentCooldownPass(limit: number): Promise<number> {
+  if (limit <= 0) return 0;
+  const note = `cooldown-pass:${new Date().toISOString().slice(0, 10)}`;
+  const r = await sql`
+    WITH cte AS (
+      SELECT id
+      FROM public_owner_leads
+      WHERE status = 'sent'
+        AND opted_out = false
+        AND opened_at IS NULL
+        AND clicked_at IS NULL
+        AND signed_up_at IS NULL
+        AND sequence_status = 'exhausted'
+        AND COALESCE(notes, '') ILIKE '%second-pass-call%'
+        AND COALESCE(notes, '') NOT ILIKE '%cooldown-pass%'
+        AND COALESCE(last_touch_at, sent_at) < NOW() - INTERVAL '21 days'
+      ORDER BY COALESCE(last_touch_at, sent_at) ASC
+      LIMIT ${limit}
+      FOR UPDATE SKIP LOCKED
+    )
+    UPDATE public_owner_leads p
+    SET status = 'queued',
+        queued_at = NOW(),
+        sequence_status = 'active',
+        next_touch_at = NULL,
+        next_touch_kind = NULL,
+        touch_count = 0,
+        notes = CASE
+          WHEN notes IS NULL OR notes = '' THEN ${note}
+          ELSE notes || ' | ' || ${note}
+        END,
+        updated_at = NOW()
+    FROM cte
+    WHERE p.id = cte.id
     RETURNING p.id
   `;
   return r.rows.length;
@@ -91,6 +176,7 @@ export async function refillQueuedStock(opts?: {
   let sourcesQueued = 0;
   let extracted = 0;
   let recycled = 0;
+  let secondPassQueued = 0;
   let starvationAlerted = false;
 
   if (queuedBefore >= target) {
@@ -102,6 +188,7 @@ export async function refillQueuedStock(opts?: {
       extracted: 0,
       recycled: 0,
       sourcesQueued: 0,
+      secondPassQueued: 0,
       errors: [],
     };
   }
@@ -275,7 +362,7 @@ export async function refillQueuedStock(opts?: {
   await promoteNewToQueued(target);
 
   // Segunda pasada opendata si aún falta (nunca en modo light)
-  const mid = await countQueued();
+  let mid = await countQueued();
   if (!light && mid < target) {
     try {
       const od2 = await importAllOpenDataToQueue({
@@ -286,6 +373,27 @@ export async function refillQueuedStock(opts?: {
       sourcesQueued += od2.sourcesQueued;
     } catch (e) {
       errors.push(`opendata2:${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  // Opendata/extract agotados → silents exhausted (cola nunca a 0)
+  mid = await countQueued();
+  if (mid < target) {
+    try {
+      const need = target - mid;
+      const n1 = await requeueSilentSecondPass(need);
+      secondPassQueued += n1;
+      if (n1) errors.push(`secondPass=${n1}`);
+      mid = await countQueued();
+      if (mid < target) {
+        const n2 = await requeueSilentCooldownPass(target - mid);
+        secondPassQueued += n2;
+        if (n2) errors.push(`cooldownPass=${n2}`);
+      }
+    } catch (e) {
+      errors.push(
+        `secondPass:${e instanceof Error ? e.message : String(e)}`
+      );
     }
   }
 
@@ -321,6 +429,7 @@ export async function refillQueuedStock(opts?: {
     extracted,
     recycled,
     sourcesQueued,
+    secondPassQueued,
     errors: errors.slice(0, 16),
     starvationAlerted,
   };
